@@ -1,0 +1,8 @@
+{
+  "name": "HaritaYanıt — Google Maps Yorum & Dijital Büyüme Stüdyosu",
+  "description": "Google Maps müşteri yorumlarına işletme profilinize uygun samimi yanıtlar hazırlayan, rakip analizi ve SEO/AEO/GEO denetimi sunan yapay zeka destekli işletme asistanı.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
