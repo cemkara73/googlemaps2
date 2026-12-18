@@ -8,6 +8,8 @@ import {
   generateReviewReply,
   generateSeoAeoGeoAnalysis,
 } from './lib/gemini.ts';
+import { formatGeminiError } from './lib/apiErrors.ts';
+import { createRateLimiter, rateLimit } from './lib/rateLimit.ts';
 import { extractActionItemsFromMarkdown, normalizeWebsiteUrl } from './src/utils/analysisParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -15,6 +17,31 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+
+const MINUTE = 60_000;
+const DAILY_AI_REQUEST_LIMIT = Number(process.env.DAILY_AI_REQUEST_LIMIT) || 300;
+
+// Per visitor (IP): review replies are cheap, the grounded analyses are not.
+const replyLimiter = createRateLimiter({ windowMs: MINUTE, max: 10 });
+const analysisLimiter = createRateLimiter({ windowMs: 10 * MINUTE, max: 5 });
+// Across all visitors: a hard daily ceiling on Gemini calls.
+const dailyLimiter = createRateLimiter({
+  windowMs: 24 * 60 * MINUTE,
+  max: DAILY_AI_REQUEST_LIMIT,
+  keyOf: () => 'all',
+});
+
+/**
+ * Behind a reverse proxy (Cloud Run, Nginx…) every request comes from the
+ * proxy's IP unless Express trusts X-Forwarded-For. Set TRUST_PROXY to the
+ * number of proxy hops (usually 1). Leave it unset when the server is reached
+ * directly, otherwise clients could fake their IP to dodge the limits.
+ */
+function parseTrustProxy(value: string | undefined): number | boolean {
+  if (!value) return false;
+  const hops = Number(value);
+  return Number.isInteger(hops) && hops >= 0 ? hops : value === 'true';
+}
 
 const reviewReplySchema = z.object({
   reviewText: z.string().trim().min(3, 'Yorum metni en az 3 karakter olmalıdır.').max(4000),
@@ -60,47 +87,16 @@ const seoSchema = z.object({
   mapsReviewCount: z.number().min(0).optional(),
 });
 
-function formatGeminiError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('GEMINI_API_KEY')) {
-    return {
-      status: 503,
-      message: 'Sunucuda GEMINI_API_KEY yapılandırılmamış. Lütfen Ayarlar > Secrets panelinden anahtarı kontrol edin.',
-    };
-  }
-  if (raw.includes('403') || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
-    return {
-      status: 403,
-      message: 'Gemini API anahtarı geçersiz veya yetkisiz. Lütfen Ayarlar > Secrets panelinden anahtarınızı kontrol edin.',
-    };
-  }
-  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
-    return {
-      status: 429,
-      message: 'Gemini API kullanım kotası geçici olarak doldu. Lütfen kısa bir süre sonra tekrar deneyin.',
-    };
-  }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
-    return {
-      status: 503,
-      message: 'Yapay zeka modeli şu an geçici yoğunluk yaşıyor (503). Lütfen birkaç saniye sonra tekrar deneyin.',
-    };
-  }
-  return {
-    status: 500,
-    message: raw || 'Yapay zeka servisi ile iletişim kurulurken beklenmeyen bir hata oluştu.',
-  };
-}
-
 async function startServer() {
   const app = express();
+  app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  app.post('/api/reviews/reply', async (req, res) => {
+  app.post('/api/reviews/reply', rateLimit([replyLimiter, dailyLimiter]), async (req, res) => {
     const parsed = reviewReplySchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -119,7 +115,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/analyze/competitors', async (req, res) => {
+  app.post('/api/analyze/competitors', rateLimit([analysisLimiter, dailyLimiter]), async (req, res) => {
     const parsed = competitorSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -143,7 +139,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/analyze/seo', async (req, res) => {
+  app.post('/api/analyze/seo', rateLimit([analysisLimiter, dailyLimiter]), async (req, res) => {
     const parsed = seoSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
